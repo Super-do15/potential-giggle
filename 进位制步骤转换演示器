@@ -1,0 +1,762 @@
+#include <windows.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+
+#define IDC_SRC_EDIT       1001
+#define IDC_SRC_BASE       1002
+#define IDC_DST_BASE       1003
+#define IDC_SHIFT_EDIT     1004
+#define IDC_BTN_LOGICAL_L  1005
+#define IDC_BTN_LOGICAL_R  1006
+#define IDC_BTN_ARITH_R    1007
+#define IDC_BTN_ARITH_L    1008
+#define IDC_BTN_EXAMPLE    1009
+#define IDC_BTN_CLEAR      1010
+
+#define WM_APP_REFRESH     (WM_APP + 1)
+
+/*
+    程序采用 32 位无符号整数保存内部二进制数据。
+    同时显示有符号十进制值和补码表示。
+*/
+typedef enum {
+    SHIFT_NONE,
+    SHIFT_LOGICAL_LEFT,
+    SHIFT_LOGICAL_RIGHT,
+    SHIFT_ARITHMETIC_LEFT,
+    SHIFT_ARITHMETIC_RIGHT
+} ShiftOperation;
+
+static HINSTANCE g_hInstance;
+static HFONT g_hFont;
+static HFONT g_hTitleFont;
+
+static ShiftOperation g_operation = SHIFT_NONE;
+static uint32_t g_inputValue = 0;
+static uint32_t g_resultValue = 0;
+static unsigned int g_shiftCount = 0;
+static char g_statusText[512] = "请输入数值并选择移位操作";
+static char g_sourceBaseText[16] = "10";
+static char g_targetBaseText[16] = "2";
+
+/*
+    清理末尾换行、空格等字符。
+*/
+static void trim(char *text)
+{
+    size_t length = strlen(text);
+
+    while (length > 0 &&
+           (text[length - 1] == ' ' ||
+            text[length - 1] == '\r' ||
+            text[length - 1] == '\n' ||
+            text[length - 1] == '\t')) {
+        text[--length] = '\0';
+    }
+}
+
+/*
+    将十六进制字符转换为数值。
+*/
+static int hex_digit_value(char c)
+{
+    c = (char)toupper((unsigned char)c);
+
+    if (c >= '0' && c <= '9')
+        return c - '0';
+
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+
+    return -1;
+}
+
+/*
+    按指定进制解析字符串。
+    支持二、八、十、十六进制；支持负号。
+*/
+static int parse_base_number(const char *text, unsigned int base,
+                             int32_t *result)
+{
+    char buffer[128];
+    unsigned long long value = 0;
+    int negative = 0;
+    size_t i = 0;
+    size_t length;
+
+    snprintf(buffer, sizeof(buffer), "%s", text);
+    trim(buffer);
+    length = strlen(buffer);
+
+    if (length == 0)
+        return 0;
+
+    if (buffer[0] == '-') {
+        negative = 1;
+        i = 1;
+    } else if (buffer[0] == '+') {
+        i = 1;
+    }
+
+    for (; i < length; ++i) {
+        int digit;
+
+        if (base == 16) {
+            digit = hex_digit_value(buffer[i]);
+        } else {
+            digit = isdigit((unsigned char)buffer[i])
+                    ? buffer[i] - '0'
+                    : -1;
+        }
+
+        if (digit < 0 || (unsigned int)digit >= base)
+            return 0;
+
+        if (value > (2147483648ULL + 1) / base)
+            return 0;
+
+        value = value * base + (unsigned int)digit;
+    }
+
+    if (!negative) {
+        if (value > 2147483647ULL)
+            return 0;
+
+        *result = (int32_t)value;
+    } else {
+        if (value > 2147483648ULL)
+            return 0;
+
+        if (value == 2147483648ULL)
+            *result = (int32_t)INT32_MIN;
+        else
+            *result = -(int32_t)value;
+    }
+
+    return 1;
+}
+
+/*
+    获取组合框中选择的进制。
+*/
+static unsigned int get_combo_base(HWND hwnd, int controlId)
+{
+    char text[16] = {0};
+    GetDlgItemTextA(hwnd, controlId, text, sizeof(text));
+    return (unsigned int)atoi(text);
+}
+
+/*
+    格式化无符号 32 位数为指定进制。
+*/
+static void format_uint32_base(uint32_t value, unsigned int base,
+                               char *output, size_t outputSize)
+{
+    if (base == 2) {
+        size_t i;
+
+        for (i = 0; i < 32; ++i)
+            output[i] = ((value >> (31 - i)) & 1) ? '1' : '0';
+
+        for (i = 0; i < 32; i += 4) {
+            /* 在结果末尾插入分组前先复制到缓冲区，因此此处由调用者自行分组。 */
+            (void)i;
+        }
+
+        output[32] = '\0';
+    } else if (base == 8) {
+        const char digits[] = "01234567";
+        char reversed[12];
+        char *source = reversed;
+        unsigned int index = 0;
+
+        do {
+            reversed[index++] = digits[value & 7];
+            value >>= 3;
+        } while (value != 0);
+
+        if (index > outputSize - 1)
+            index = (unsigned int)(outputSize - 1);
+
+        {
+            unsigned int i;
+            for (i = 0; i < index; ++i)
+                output[i] = source[index - 1 - i];
+        }
+        output[index] = '\0';
+    } else if (base == 16) {
+        const char digits[] = "0123456789ABCDEF";
+        char reversed[12];
+        unsigned int index = 0;
+
+        do {
+            reversed[index++] = digits[value & 15];
+            value >>= 4;
+        } while (value != 0);
+
+        snprintf(output, outputSize, "0");
+
+        if (index > 0) {
+            unsigned int i;
+            unsigned int pos = 0;
+
+            if (index + 1 < outputSize)
+                pos = (unsigned int)snprintf(output, outputSize, "0x");
+
+            for (i = 0; i < index && pos < outputSize - 1; ++i)
+                output[pos++] = reversed[index - 1 - i];
+
+            output[pos] = '\0';
+        }
+    } else {
+        snprintf(output, outputSize, "%u", (unsigned int)value);
+    }
+}
+
+/*
+    格式化补码的二进制形式，并每四位增加空格。
+*/
+static void format_binary_grouped(uint32_t value, char *output,
+                                  size_t outputSize)
+{
+    char raw[33];
+    size_t i;
+    size_t pos = 0;
+
+    format_uint32_base(value, 2, raw, sizeof(raw));
+
+    for (i = 0; i < 32 && pos + 1 < outputSize; ++i) {
+        if (i > 0 && i % 4 == 0)
+            output[pos++] = ' ';
+
+        if (pos < outputSize - 1)
+            output[pos++] = raw[i];
+    }
+
+    output[pos] = '\0';
+}
+
+/*
+    对 32 位补码执行逻辑左移。
+*/
+static uint32_t logical_shift_left(uint32_t value, unsigned int count)
+{
+    if (count == 0)
+        return value;
+
+    if (count >= 32)
+        return 0;
+
+    return value << count;
+}
+
+/*
+    对 32 位补码执行逻辑右移。
+*/
+static uint32_t logical_shift_right(uint32_t value, unsigned int count)
+{
+    if (count == 0)
+        return value;
+
+    if (count >= 32)
+        return 0;
+
+    return value >> count;
+}
+
+/*
+    算术左移在 32 位补码中与逻辑左移相同。
+*/
+static uint32_t arithmetic_shift_left(uint32_t value, unsigned int count)
+{
+    return logical_shift_left(value, count);
+}
+
+/*
+    算术右移：首先进行逻辑右移，
+    然后根据原最高位是否为 1 补足左侧高位。
+*/
+static uint32_t arithmetic_shift_right(uint32_t value, unsigned int count)
+{
+    uint32_t result;
+
+    if (count == 0)
+        return value;
+
+    if (count >= 32)
+        return (value & 0x80000000U) ? 0xFFFFFFFFU : 0;
+
+    result = value >> count;
+
+    if (value & 0x80000000U)
+        result |= (0xFFFFFFFFU << (32 - count));
+
+    return result;
+}
+
+/*
+    绘制普通文本。
+*/
+static void draw_text(HDC hdc, int x, int y, int width, int height,
+                      const char *text, HFONT font)
+{
+    RECT rect;
+    HGDIOBJ oldFont;
+
+    rect.left = x;
+    rect.top = y;
+    rect.right = x + width;
+    rect.bottom = y + height;
+
+    oldFont = SelectObject(hdc, font);
+    SetBkMode(hdc, TRANSPARENT);
+    DrawTextA(hdc, text, -1, &rect,
+              DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+    SelectObject(hdc, oldFont);
+}
+
+/*
+    绕过编辑控件得到当前移位数量。
+*/
+static int read_shift_count(HWND hwnd)
+{
+    char text[16];
+
+    GetDlgItemTextA(hwnd, IDC_SHIFT_EDIT, text, sizeof(text));
+    trim(text);
+
+    if (text[0] == '\0')
+        return -1;
+
+    return atoi(text);
+}
+
+/*
+    执行移位并刷新界面。
+*/
+static void execute_shift(HWND hwnd, ShiftOperation operation)
+{
+    char srcText[128];
+    char destinationText[128];
+    unsigned int sourceBase;
+    unsigned int destinationBase;
+    int shiftCount;
+    int32_t parsedValue;
+
+    GetDlgItemTextA(hwnd, IDC_SRC_EDIT, srcText, sizeof(srcText));
+    trim(srcText);
+
+    sourceBase = get_combo_base(hwnd, IDC_SRC_BASE);
+    destinationBase = get_combo_base(hwnd, IDC_DST_BASE);
+
+    if (!parse_base_number(srcText, sourceBase, &parsedValue)) {
+        snprintf(g_statusText, sizeof(g_statusText),
+                 "输入格式错误：请检查数值和所选源进制");
+        g_operation = SHIFT_NONE;
+        InvalidateRect(hwnd, NULL, TRUE);
+        return;
+    }
+
+    shiftCount = read_shift_count(hwnd);
+
+    if (shiftCount < 0 || shiftCount > 31) {
+        snprintf(g_statusText, sizeof(g_statusText),
+                 "移位位数必须为 0 到 31");
+        g_operation = SHIFT_NONE;
+        InvalidateRect(hwnd, NULL, TRUE);
+        return;
+    }
+
+    g_shiftCount = (unsigned int)shiftCount;
+    g_inputValue = (uint32_t)parsedValue;
+
+    switch (operation) {
+    case SHIFT_LOGICAL_LEFT:
+        g_resultValue = logical_shift_left(g_inputValue, g_shiftCount);
+        break;
+
+    case SHIFT_LOGICAL_RIGHT:
+        g_resultValue = logical_shift_right(g_inputValue, g_shiftCount);
+        break;
+
+    case SHIFT_ARITHMETIC_LEFT:
+        g_resultValue = arithmetic_shift_left(g_inputValue, g_shiftCount);
+        break;
+
+    case SHIFT_ARITHMETIC_RIGHT:
+        g_resultValue = arithmetic_shift_right(g_inputValue, g_shiftCount);
+        break;
+
+    default:
+        g_resultValue = g_inputValue;
+        break;
+    }
+
+    g_operation = operation;
+    snprintf(g_sourceBaseText, sizeof(g_sourceBaseText),
+             "%u", sourceBase);
+    snprintf(g_targetBaseText, sizeof(g_targetBaseText),
+             "%u", destinationBase);
+
+    format_uint32_base(g_resultValue, destinationBase,
+                       destinationText, sizeof(destinationText));
+
+    snprintf(g_statusText, sizeof(g_statusText),
+             "操作成功：移位位数 = %u，目标进制 = %u，结果 = %s",
+             g_shiftCount, destinationBase, destinationText);
+
+    InvalidateRect(hwnd, NULL, TRUE);
+}
+
+/*
+    绘制二进制和移位相关的主要演示区域。
+*/
+static void paint_demo(HDC hdc)
+{
+    char originalBinary[40];
+    char resultBinary[40];
+    char originalHex[20];
+    char resultHex[20];
+    char originalDecimal[20];
+    char resultDecimal[20];
+    char title[128];
+    char line[256];
+    char stepInfo[512];
+    int32_t originalSigned;
+    int32_t resultSigned;
+
+    format_binary_grouped(g_inputValue, originalBinary,
+                          sizeof(originalBinary));
+    format_binary_grouped(g_resultValue, resultBinary,
+                          sizeof(resultBinary));
+
+    format_uint32_base(g_inputValue, 16, originalHex, sizeof(originalHex));
+    format_uint32_base(g_resultValue, 16, resultHex, sizeof(resultHex));
+
+    originalSigned = (int32_t)g_inputValue;
+    resultSigned = (int32_t)g_resultValue;
+
+    snprintf(originalDecimal, sizeof(originalDecimal),
+             "%lld", (long long)originalSigned);
+    snprintf(resultDecimal, sizeof(resultDecimal),
+             "%lld", (long long)resultSigned);
+
+    switch (g_operation) {
+    case SHIFT_LOGICAL_LEFT:
+        snprintf(title, sizeof(title),
+                 "逻辑左移（Logical Shift Left）");
+        break;
+    case SHIFT_LOGICAL_RIGHT:
+        snprintf(title, sizeof(title),
+                 "逻辑右移（Logical Shift Right）");
+        break;
+    case SHIFT_ARITHMETIC_LEFT:
+        snprintf(title, sizeof(title),
+                 "算术左移（Arithmetic Shift Left）");
+        break;
+    case SHIFT_ARITHMETIC_RIGHT:
+        snprintf(title, sizeof(title),
+                 "算术右移（Arithmetic Shift Right）");
+        break;
+    default:
+        snprintf(title, sizeof(title),
+                 "移位与进制转换演示器");
+        break;
+    }
+
+    draw_text(hdc, 20, 230, 760, 30, title, g_hTitleFont);
+
+    snprintf(line, sizeof(line),
+             "原始补码：%s",
+             originalBinary);
+    draw_text(hdc, 30, 275, 740, 35, line, g_hFont);
+
+    snprintf(line, sizeof(line),
+             "十进制：%s    十六进制：%s",
+             originalDecimal, originalHex);
+    draw_text(hdc, 30, 310, 740, 30, line, g_hFont);
+
+    snprintf(line, sizeof(line),
+             "移位结果：%s",
+             resultBinary);
+    draw_text(hdc, 30, 355, 740, 35, line, g_hFont);
+
+    snprintf(line, sizeof(line),
+             "十进制：%s    十六进制：%s",
+             resultDecimal, resultHex);
+    draw_text(hdc, 30, 390, 740, 30, line, g_hFont);
+
+    if (g_operation == SHIFT_LOGICAL_RIGHT) {
+        snprintf(stepInfo, sizeof(stepInfo),
+                 "逻辑右移规则：向右移动 %u 位；左侧全部补入 0。",
+                 g_shiftCount);
+    } else if (g_operation == SHIFT_ARITHMETIC_RIGHT) {
+        snprintf(stepInfo, sizeof(stepInfo),
+                 "算术右移规则：向右移动 %u 位；左侧补入原最高位（符号位）。",
+                 g_shiftCount);
+    } else if (g_operation == SHIFT_LOGICAL_LEFT ||
+               g_operation == SHIFT_ARITHMETIC_LEFT) {
+        snprintf(stepInfo, sizeof(stepInfo),
+                 "左移规则：向左移动 %u 位；右侧全部补入 0；超出的高位丢弃。",
+                 g_shiftCount);
+    } else {
+        snprintf(stepInfo, sizeof(stepInfo),
+                 "尚未执行操作。请选择逻辑或算术移位按钮。");
+    }
+
+    draw_text(hdc, 30, 430, 740, 50, stepInfo, g_hFont);
+
+    /*
+        进制转换说明：
+        二进制、八进制和十六进制直接按位分组；
+        十进制使用无符号数值格式输出。
+    */
+    if (g_operation != SHIFT_NONE) {
+        unsigned int destinationBase = get_combo_base(
+            GetParent(hdc == NULL ? NULL : WindowFromDC(hdc)),
+            IDC_DST_BASE);
+
+        char targetValue[128];
+        format_uint32_base(g_resultValue, destinationBase,
+                           targetValue, sizeof(targetValue));
+
+        snprintf(line, sizeof(line),
+                 "转换步骤：32 位补码 → 绝对数值计算 → 按 %u 进制连续取余/分组 → %s",
+                 destinationBase, targetValue);
+        draw_text(hdc, 30, 500, 740, 55, g_hFont ? line : line,
+                  g_hFont);
+    }
+
+    draw_text(hdc, 30, 555, 740, 25, g_statusText, g_hFont);
+}
+
+/*
+    窗口绘制处理。
+*/
+static LRESULT CALLBACK window_proc(HWND hwnd, UINT message,
+                                    WPARAM wParam, LPARAM lParam)
+{
+    switch (message) {
+    case WM_CREATE: {
+        HFONT oldFont = (HFONT)SendMessage(hwnd, WM_GETFONT, 0, 0);
+
+        g_hFont = CreateFontA(
+            18, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            ANSI_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            DEFAULT_QUALITY, DEFAULT_PITCH | FF_SWISS,
+            "Microsoft YaHei");
+
+        g_hTitleFont = CreateFontA(
+            26, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+            ANSI_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            DEFAULT_QUALITY, DEFAULT_PITCH | FF_SWISS,
+            "Microsoft YaHei");
+
+        (void)oldFont;
+
+        CreateWindowA("STATIC", "源数值：",
+                      WS_VISIBLE | WS_CHILD,
+                      20, 20, 80, 24, hwnd, NULL, g_hInstance, NULL);
+        CreateWindowA("EDIT", "10",
+                      WS_VISIBLE | WS_CHILD | WS_BORDER | ES_AUTOHSCROLL,
+                      100, 18, 160, 28, hwnd,
+                      (HMENU)IDC_SRC_EDIT, g_hInstance, NULL);
+
+        CreateWindowA("STATIC", "源进制：",
+                      WS_VISIBLE | WS_CHILD,
+                      280, 20, 70, 24, hwnd, NULL, g_hInstance, NULL);
+        {
+            HWND combo = CreateWindowA("COMBOBOX", "",
+                                       WS_VISIBLE | WS_CHILD |
+                                       CBS_DROPDOWNLIST,
+                                       350, 18, 80, 160, hwnd,
+                                       (HMENU)IDC_SRC_BASE,
+                                       g_hInstance, NULL);
+            SendMessageA(combo, CB_ADDSTRING, 0, (LPARAM)"2");
+            SendMessageA(combo, CB_ADDSTRING, 0, (LPARAM)"8");
+            SendMessageA(combo, CB_ADDSTRING, 0, (LPARAM)"10");
+            SendMessageA(combo, CB_ADDSTRING, 0, (LPARAM)"16");
+            SendMessageA(combo, CB_SETCURSEL, 2, 0);
+        }
+
+        CreateWindowA("STATIC", "目标进制：",
+                      WS_VISIBLE | WS_CHILD,
+                      450, 20, 80, 24, hwnd, NULL, g_hInstance, NULL);
+        {
+            HWND combo = CreateWindowA("COMBOBOX", "",
+                                       WS_VISIBLE | WS_CHILD |
+                                       CBS_DROPDOWNLIST,
+                                       530, 18, 80, 160, hwnd,
+                                       (HMENU)IDC_DST_BASE,
+                                       g_hInstance, NULL);
+            SendMessageA(combo, CB_ADDSTRING, 0, (LPARAM)"2");
+            SendMessageA(combo, CB_ADDSTRING, 0, (LPARAM)"8");
+            SendMessageA(combo, CB_ADDSTRING, 0, (LPARAM)"10");
+            SendMessageA(combo, CB_ADDSTRING, 0, (LPARAM)"16");
+            SendMessageA(combo, CB_SETCURSEL, 0, 0);
+        }
+
+        CreateWindowA("STATIC", "移位位数：",
+                      WS_VISIBLE | WS_CHILD,
+                      630, 20, 80, 24, hwnd, NULL, g_hInstance, NULL);
+        CreateWindowA("EDIT", "3",
+                      WS_VISIBLE | WS_CHILD | WS_BORDER | ES_NUMBER,
+                      710, 18, 60, 28, hwnd,
+                      (HMENU)IDC_SHIFT_EDIT, g_hInstance, NULL);
+
+        CreateWindowA("BUTTON", "逻辑左移",
+                      WS_VISIBLE | WS_CHILD | BS_PUSHBUTTON,
+                      20, 70, 175, 38, hwnd,
+                      (HMENU)IDC_BTN_LOGICAL_L, g_hInstance, NULL);
+
+        CreateWindowA("BUTTON", "逻辑右移",
+                      WS_VISIBLE | WS_CHILD | BS_PUSHBUTTON,
+                      205, 70, 175, 38, hwnd,
+                      (HMENU)IDC_BTN_LOGICAL_R, g_hInstance, NULL);
+
+        CreateWindowA("BUTTON", "算术左移",
+                      WS_VISIBLE | WS_CHILD | BS_PUSHBUTTON,
+                      390, 70, 175, 38, hwnd,
+                      (HMENU)IDC_BTN_ARITH_L, g_hInstance, NULL);
+
+        CreateWindowA("BUTTON", "算术右移",
+                      WS_VISIBLE | WS_CHILD | BS_PUSHBUTTON,
+                      575, 70, 195, 38, hwnd,
+                      (HMENU)IDC_BTN_ARITH_R, g_hInstance, NULL);
+
+        CreateWindowA("BUTTON", "载入负数示例",
+                      WS_VISIBLE | WS_CHILD | BS_PUSHBUTTON,
+                      20, 120, 175, 38, hwnd,
+                      (HMENU)IDC_BTN_EXAMPLE, g_hInstance, NULL);
+
+        CreateWindowA("BUTTON", "清除",
+                      WS_VISIBLE | WS_CHILD | BS_PUSHBUTTON,
+                      205, 120, 175, 38, hwnd,
+                      (HMENU)IDC_BTN_CLEAR, g_hInstance, NULL);
+
+        return 0;
+    }
+
+    case WM_COMMAND:
+        switch (LOWORD(wParam)) {
+        case IDC_BTN_LOGICAL_L:
+            execute_shift(hwnd, SHIFT_LOGICAL_LEFT);
+            break;
+        case IDC_BTN_LOGICAL_R:
+            execute_shift(hwnd, SHIFT_LOGICAL_RIGHT);
+            break;
+        case IDC_BTN_ARITH_L:
+            execute_shift(hwnd, SHIFT_ARITHMETIC_LEFT);
+            break;
+        case IDC_BTN_ARITH_R:
+            execute_shift(hwnd, SHIFT_ARITHMETIC_RIGHT);
+            break;
+        case IDC_BTN_EXAMPLE:
+            SetDlgItemTextA(hwnd, IDC_SRC_EDIT, "-5");
+            SetDlgItemTextA(hwnd, IDC_SHIFT_EDIT, "2");
+            SendDlgItemMessageA(hwnd, IDC_SRC_BASE,
+                                CB_SETCURSEL, 2, 0);
+            execute_shift(hwnd, SHIFT_ARITHMETIC_RIGHT);
+            break;
+        case IDC_BTN_CLEAR:
+            g_operation = SHIFT_NONE;
+            g_inputValue = 0;
+            g_resultValue = 0;
+            g_shiftCount = 0;
+            SetDlgItemTextA(hwnd, IDC_SRC_EDIT, "");
+            SetDlgItemTextA(hwnd, IDC_SHIFT_EDIT, "0");
+            snprintf(g_statusText, sizeof(g_statusText),
+                     "已清除，请重新输入");
+            InvalidateRect(hwnd, NULL, TRUE);
+            break;
+        }
+        return 0;
+
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hwnd, &ps);
+
+        HBRUSH background =
+            CreateSolidBrush(RGB(248, 250, 252));
+        FillRect(hdc, &ps.rcPaint, background);
+        DeleteObject(background);
+
+        paint_demo(hdc);
+
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+
+    case WM_DESTROY:
+        if (g_hFont)
+            DeleteObject(g_hFont);
+
+        if (g_hTitleFont)
+            DeleteObject(g_hTitleFont);
+
+        PostQuitMessage(0);
+        return 0;
+    }
+
+    return DefWindowProcA(hwnd, message, wParam, lParam);
+}
+
+int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
+                   LPSTR lpCmdLine, int nCmdShow)
+{
+    const char className[] = "ShiftConverterDemo";
+    WNDCLASSEXA windowClass;
+    HWND hwnd;
+    MSG message;
+    RECT clientRect = {0, 0, 800, 600};
+
+    g_hInstance = hInstance;
+    (void)hPrevInstance;
+    (void)lpCmdLine;
+
+    memset(&windowClass, 0, sizeof(windowClass));
+    windowClass.cbSize = sizeof(windowClass);
+    windowClass.style = CS_HREDRAW | CS_VREDRAW;
+    windowClass.lpfnWndProc = window_proc;
+    windowClass.hInstance = hInstance;
+    windowClass.hCursor = LoadCursor(NULL, IDC_ARROW);
+    windowClass.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    windowClass.lpszClassName = className;
+
+    if (!RegisterClassExA(&windowClass))
+        return 1;
+
+    AdjustWindowRect(&clientRect, WS_OVERLAPPED | WS_CAPTION |
+                     WS_SYSMENU | WS_MINIMIZEBOX, FALSE);
+
+    hwnd = CreateWindowExA(
+        0,
+        className,
+        "逻辑移位与算术移位及进制转换演示器",
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU |
+        WS_MINIMIZEBOX,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        clientRect.right - clientRect.left,
+        clientRect.bottom - clientRect.top,
+        NULL,
+        NULL,
+        hInstance,
+        NULL);
+
+    if (!hwnd)
+        return 1;
+
+    ShowWindow(hwnd, nCmdShow);
+    UpdateWindow(hwnd);
+
+    while (GetMessageA(&message, NULL, 0, 0) > 0) {
+        TranslateMessage(&message);
+        DispatchMessageA(&message);
+    }
+
+    return (int)message.wParam;
+}
