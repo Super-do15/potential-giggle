@@ -3,6 +3,7 @@
 > 团队项目仓库 —— AI 结对编程作业：**进位制转换步骤演示器**（含逻辑移位 / 算术移位）
 >
 > 单文件 Python 程序，入口 `src/base_converter.py`，只用标准库 tkinter，无需 `pip install` 任何依赖。
+> 程序含「进位制转换」与「移位运算」两个标签页：前者逐行展示按权展开 / 除基取余推导，后者对比逻辑移位与算术移位的符号位处理。
 
 ## 目录
 
@@ -39,8 +40,19 @@ git checkout -b feature/你的分支名
 | [AI 结对编程记录](AI_Prompts_Log.md) | 3 次代表性提示词、AI 原始输出、人工修改（按作业要求置于仓库根目录） |
 | [UI 模块功能提案](docs/ui-a2-proposal.md) | UI 模块功能划分提案 |
 | [UI 提示词原文](docs/prompt-ui-a2.md) | 生成程序骨架时使用的系统提示词全文 |
+| [冲突演练记录](docs/冲突演练记录.md) | 合并冲突的制造、解决与验证全过程 |
 
-配图与运行截图统一放在 `docs/images/`。
+## 运行截图
+
+**进位制转换**（输入 22，从十进制转二进制，逐行展示除基取余过程）：
+
+![进位制转换运行截图](docs/images/run-convert.png)
+
+**移位运算**（0xFFFFFFF8 算术右移 1 位，对比逻辑/算术移位的符号位处理）：
+
+![移位运算运行截图](docs/images/run-shift.png)
+
+其他配图（系统架构图、测试结果图）统一放在 `docs/images/`。
 
 ## 团队协作流程
 
@@ -69,7 +81,8 @@ git checkout -b feature/你的分支名
 | `feature/event-wangzihan` | 事件响应 + 文档 | 已合并（PR #7） |
 | `feature/event-lsm` | 文档 / 难点与总结 | 已合并（PR #8） |
 | `feature/integration` | 集成装配 | 已合并（PR #3 / #9 / #10） |
-| `feature/core-liuyuhe` | 核心计算 | 进行中，未提交 PR |
+| `feature/core-liuyuhe` | 移位运算模块 | 已并入 main（Python 版移位页） |
+| `feature/ui-screen-size` | 界面尺寸 / 冲突演练 | 已合并（合并冲突已解决，见冲突演练记录） |
 
 ## 提交信息规范
 
