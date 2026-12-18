@@ -191,8 +191,9 @@ class ConverterUI:
         """构建整个界面。所有区块用 pack 垂直排列，步骤区填满剩余空间。"""
         self.root = root
         root.title("进位制转换步骤演示器")
-        root.geometry("760x560")
-        root.minsize(760, 560)     # 允许放大但不允许缩得太小导致控件重叠
+        feature/ui-screen-size
+        root.geometry("1024x768")
+        root.minsize(800, 960)     # 允许放大但不允许缩得太小导致控件重叠
 
         self.value_var = tk.StringVar()
         self.src_var = tk.StringVar(value="10")
