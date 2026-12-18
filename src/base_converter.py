@@ -1,13 +1,16 @@
 # -*- coding: utf-8 -*-
-"""进位制转换步骤演示器（单文件、仅标准库）。
+"""进位制转换步骤演示器 + 移位运算演示（单文件、仅标准库）。
 
 设计思路见 docs/prompt-ui-a2.md。
 整体分为三层：
-    ConvertLayer  —— 纯算法层，只做校验、换算与步骤生成，绝不接触界面控件；
-    ConverterUI   —— 界面层，负责窗口、控件、布局与结果渲染；
-    main          —— 入口层，负责组装界面并绑定按钮事件。
+    ConvertLayer / ShiftLayer —— 纯算法层，只做校验、换算与步骤生成，绝不接触界面控件；
+    ConverterUI               —— 界面层，负责窗口、控件、布局与结果渲染；
+    main                      —— 入口层，负责组装界面并绑定按钮事件。
 算法层返回的「步骤」是结构化字典列表，界面层只负责逐行渲染，便于后续扩展
 （例如导出步骤、切换语言、换成 Web 界面）。
+
+本版本在原进位制转换基础上，通过 ttk.Notebook 增加「移位运算」标签页，
+支持逻辑左移 / 逻辑右移 / 算术左移 / 算术右移，并按 32 位补码逐位展示过程。
 """
 
 from __future__ import annotations
@@ -176,10 +179,149 @@ class ConvertLayer:
 
 
 # ==========================================================================
+# 算法层 shift：32 位补码移位运算，不引用任何 tkinter 对象
+# ==========================================================================
+class ShiftLayer:
+    """32 位补码的移位运算与逐位推导步骤生成。
+
+    约定：机器字长为 32 位，输入值先解析成 0 ~ 2^32-1 的无符号位模式，
+    再按有符号补码解释以说明符号位变化。四种操作定义如下：
+        逻辑左移   —— 整体左移，低位补 0；
+        逻辑右移   —— 整体右移，高位补 0（不保留符号）；
+        算术左移   —— 补码下与逻辑左移相同，低位补 0；
+        算术右移   —— 整体右移，高位补符号位（保留正负号）。
+    """
+
+    WORD_BITS = 32
+    MASK = (1 << 32) - 1        # 0xFFFFFFFF，用于截取低 32 位
+    SIGN_BIT = 1 << 31          # 0x80000000，最高位即符号位
+    ALLOWED_BASES = (2, 8, 10, 16)
+    DIGITS = "0123456789ABCDEF"
+
+    @staticmethod
+    def _step(phase: str, kind: str, text: str) -> dict:
+        """构造一条结构化步骤记录，与 ConvertLayer 保持同一格式。"""
+        return {"phase": phase, "kind": kind, "text": text}
+
+    @classmethod
+    def to_binary(cls, value: int, bits: int = 32) -> str:
+        """把 0 ~ 2^bits-1 的值格式化为固定 bits 位的二进制字符串。"""
+        return format(value & ((1 << bits) - 1), "0%db" % bits)
+
+    @classmethod
+    def signed_value(cls, value: int) -> int:
+        """把 32 位无符号位模式按有符号补码解释，返回对应的十进制整数。"""
+        value &= cls.MASK
+        return value - (1 << 32) if value & cls.SIGN_BIT else value
+
+    @classmethod
+    def _validate(cls, value_text: str, src_base: int, count_text: str) -> str:
+        """校验移位输入，返回错误说明；通过时返回空字符串。"""
+        if src_base not in cls.ALLOWED_BASES:
+            return "仅支持 2、8、10、16 进制输入。"
+        value_text = value_text.strip()
+        if not value_text:
+            return "请输入要进行移位的数值。"
+        allowed = cls.DIGITS[:src_base]
+        for index, char in enumerate(value_text.upper(), start=1):
+            if char not in allowed:
+                return ("第 %d 位字符 '%s' 不是 %d 进制的合法数字。"
+                        % (index, char, src_base))
+        # 解析后必须落在 32 位无符号范围内
+        if int(value_text, src_base) > cls.MASK:
+            return "数值超过 32 位无符号范围（最大 0xFFFFFFFF）。"
+        count_text = count_text.strip()
+        if not count_text.isdigit():
+            return "移位位数必须是 0 到 31 之间的整数。"
+        count = int(count_text)
+        if count > 31:
+            return "移位位数不能超过 31（32 位字长）。"
+        return ""
+
+    @classmethod
+    def shift(cls, value_text: str, src_base: int,
+              count_text: str, operation: str) -> dict:
+        """执行一次移位，返回结果与完整步骤。
+
+        operation 取值为 logical_left / logical_right /
+        arithmetic_left / arithmetic_right。
+        """
+        empty = {"ok": False, "error": "", "result": "", "binary": "",
+                 "signed": 0, "steps": []}
+        error = cls._validate(value_text, src_base, count_text)
+        if error:
+            empty["error"] = error
+            return empty
+
+        value = int(value_text.strip(), src_base) & cls.MASK
+        count = int(count_text.strip())
+        steps = []
+
+        labels = {
+            "logical_left": "逻辑左移",
+            "logical_right": "逻辑右移",
+            "arithmetic_left": "算术左移",
+            "arithmetic_right": "算术右移",
+        }
+        if operation not in labels:
+            empty["error"] = "未知的移位类型。"
+            return empty
+        label = labels[operation]
+
+        original_bits = cls.to_binary(value)
+        sign_char = original_bits[0]
+        steps.append(cls._step("准备", "title",
+                               "【%s】把 %s(%d) 写成 32 位补码" % (label, value_text.strip().upper(), src_base)))
+        steps.append(cls._step("准备", "detail",
+                               "32 位位模式：%s　| 十六进制：0x%08X　| 有符号值：%d"
+                               % (original_bits, value, cls.signed_value(value))))
+        steps.append(cls._step("准备", "note",
+                               "最高位（符号位）为 %s，%s。"
+                               % (sign_char, "表示负数" if sign_char == "1" else "表示非负数")))
+
+        # 按操作分别计算，并记录「补什么位」这一关键区别
+        if operation in ("logical_left", "arithmetic_left"):
+            result = (value << count) & cls.MASK
+            steps.append(cls._step("移位", "detail",
+                                   "整体左移 %d 位，低位补 0（逻辑左移与算术左移在补码下相同）。" % count))
+            if count:
+                lost = original_bits[:count]
+                steps.append(cls._step("移位", "note",
+                                       "被移出的高位是 %s；低位补入 %d 个 0。" % (lost, count)))
+        elif operation == "logical_right":
+            result = (value >> count) & cls.MASK
+            steps.append(cls._step("移位", "detail",
+                                   "整体右移 %d 位，高位补 0（逻辑右移不保留符号）。" % count))
+            if count:
+                lost = original_bits[-count:]
+                steps.append(cls._step("移位", "note",
+                                       "被移出的低位是 %s；高位补入 %d 个 0。" % (lost, count)))
+        else:  # arithmetic_right
+            signed = cls.signed_value(value)
+            result = (signed >> count) & cls.MASK
+            steps.append(cls._step("移位", "detail",
+                                   "整体右移 %d 位，高位补符号位 %s（算术右移保留符号）。"
+                                   % (count, sign_char)))
+            if count:
+                lost = original_bits[-count:]
+                steps.append(cls._step("移位", "note",
+                                       "被移出的低位是 %s；高位补入 %d 个 %s。"
+                                       % (lost, count, sign_char)))
+
+        result_bits = cls.to_binary(result)
+        steps.append(cls._step("结论", "result",
+                               "移位完成：%s → %s；十六进制 0x%08X；有符号值 %d。"
+                               % (original_bits, result_bits, result, cls.signed_value(result))))
+        return {"ok": True, "error": "", "result": "0x%08X" % result,
+                "binary": result_bits, "signed": cls.signed_value(result),
+                "steps": steps}
+
+
+# ==========================================================================
 # 界面层 ui：只负责控件、布局与渲染，不包含任何换算逻辑
 # ==========================================================================
 class ConverterUI:
-    """800x600 主窗口，按「输入区 / 操作区 / 结果区 / 步骤区」自上而下排布。"""
+    """1024x768 主窗口，用 Notebook 分「进位制转换」「移位运算」两个标签页。"""
 
     BASE_OPTIONS = ("2", "8", "10", "16")
     FONT_MAIN = ("Microsoft YaHei", 11)
@@ -188,144 +330,208 @@ class ConverterUI:
     FONT_STEPS = ("Microsoft YaHei", 11)
 
     def __init__(self, root: tk.Tk):
-        """构建整个界面。所有区块用 pack 垂直排列，步骤区填满剩余空间。"""
+        """构建整个界面：先建标签页容器，再分别构建两个页面。"""
         self.root = root
-        root.title("进位制转换步骤演示器")
-        feature/ui-screen-size
+        root.title("进位制转换与移位演示器")
         root.geometry("1024x768")
-        root.minsize(800, 960)     # 允许放大但不允许缩得太小导致控件重叠
+        root.minsize(900, 700)     # 允许放大但不允许缩得太小导致控件重叠
 
+        notebook = ttk.Notebook(root)
+        notebook.pack(fill="both", expand=True, padx=10, pady=10)
+
+        self.convert_page = ttk.Frame(notebook, padding=6)
+        self.shift_page = ttk.Frame(notebook, padding=6)
+        notebook.add(self.convert_page, text=" 进位制转换 ")
+        notebook.add(self.shift_page, text=" 移位运算 ")
+
+        self._build_convert_page()
+        self._build_shift_page()
+
+    # ---------- 标签页一：进位制转换 ----------
+    def _build_convert_page(self):
+        """转换页：输入区 / 操作区 / 结果区 / 步骤区，自上而下排布。"""
+        page = self.convert_page
         self.value_var = tk.StringVar()
         self.src_var = tk.StringVar(value="10")
         self.dst_var = tk.StringVar(value="2")
         self.result_var = tk.StringVar(value="等待转换…")
 
-        self._build_title()
-        self._build_input_area()
-        self._build_action_area()
-        self._build_result_area()
-        self._build_steps_area()
-
-    # ---- 各区块构建方法：每个方法只负责一块，便于单独调整布局 ----
-    def _build_title(self):
-        """顶部标题与一句话说明。"""
-        tk.Label(self.root, text="进位制转换步骤演示器",
-                 font=self.FONT_TITLE).pack(pady=(14, 2))
-        tk.Label(self.root,
-                 text="输入数值与进制，逐行查看完整的推导过程（不只是结果）",
+        tk.Label(page, text="进位制转换步骤演示器",
+                 font=self.FONT_TITLE).pack(pady=(4, 2))
+        tk.Label(page, text="输入数值与进制，逐行查看完整的推导过程（不只是结果）",
                  font=self.FONT_MAIN, fg="#666666").pack(pady=(0, 8))
 
-    def _build_input_area(self):
-        """输入区：数值输入框 + 源进制、目标进制两个只读下拉框。"""
-        frame = ttk.LabelFrame(self.root, text=" 输入区 ", padding=10)
-        frame.pack(fill="x", padx=20, pady=4)
-
+        frame = ttk.LabelFrame(page, text=" 输入区 ", padding=10)
+        frame.pack(fill="x", padx=8, pady=4)
         ttk.Label(frame, text="数值：", font=self.FONT_MAIN).grid(row=0, column=0, sticky="w")
-        entry = ttk.Entry(frame, textvariable=self.value_var,
-                          font=self.FONT_MAIN, width=34)
+        entry = ttk.Entry(frame, textvariable=self.value_var, font=self.FONT_MAIN, width=34)
         entry.grid(row=0, column=1, sticky="w", padx=(0, 24))
-        # 回车等同于点击「开始转换」；回调由 main 层稍后注入，故先做存在性判断
         entry.bind("<Return>", lambda event: self._on_convert()
                    if hasattr(self, "_on_convert") else None)
-
         ttk.Label(frame, text="源进制：", font=self.FONT_MAIN).grid(row=0, column=2, sticky="w")
         ttk.Combobox(frame, textvariable=self.src_var, values=self.BASE_OPTIONS,
                      state="readonly", width=6, font=self.FONT_MAIN).grid(row=0, column=3, padx=(0, 20))
-
         ttk.Label(frame, text="目标进制：", font=self.FONT_MAIN).grid(row=0, column=4, sticky="w")
         ttk.Combobox(frame, textvariable=self.dst_var, values=self.BASE_OPTIONS,
                      state="readonly", width=6, font=self.FONT_MAIN).grid(row=0, column=5)
-
         ttk.Label(frame,
                   text="提示：16 进制可含 A–F（不区分大小写）；最多 24 位；不支持负号与小数。",
                   font=self.FONT_MAIN, foreground="#888888").grid(
                       row=1, column=0, columnspan=6, sticky="w", pady=(8, 0))
 
-    def _build_action_area(self):
-        """操作区：开始转换与清空两个按钮，事件由 main 层统一绑定。"""
-        frame = ttk.Frame(self.root, padding=(0, 6))
-        frame.pack(fill="x", padx=20)
-        self.convert_button = ttk.Button(frame, text="开始转换")
+        action = ttk.Frame(page, padding=(0, 6))
+        action.pack(fill="x", padx=8)
+        self.convert_button = ttk.Button(action, text="开始转换")
         self.convert_button.pack(side="left", padx=(0, 10))
-        self.clear_button = ttk.Button(frame, text="清空")
+        self.clear_button = ttk.Button(action, text="清空")
         self.clear_button.pack(side="left")
 
-    def _build_result_area(self):
-        """结果区：用大字号突出最终结果与进制标注。"""
-        frame = ttk.LabelFrame(self.root, text=" 结果区 ", padding=10)
-        frame.pack(fill="x", padx=20, pady=4)
-        ttk.Label(frame, textvariable=self.result_var,
+        result = ttk.LabelFrame(page, text=" 结果区 ", padding=10)
+        result.pack(fill="x", padx=8, pady=4)
+        ttk.Label(result, textvariable=self.result_var,
                   font=self.FONT_RESULT, foreground="#1a56db").pack(anchor="w")
 
-    def _build_steps_area(self):
-        """步骤区：Text + 竖向滚动条，步骤很多时也能完整查看。
+        self.convert_steps = self._make_steps_area(page, " 步骤展示区 ")
 
-        Text 设为 disabled 防止用户误改内容；渲染时临时改回 normal。
-        """
-        frame = ttk.LabelFrame(self.root, text=" 步骤展示区 ", padding=8)
-        frame.pack(fill="both", expand=True, padx=20, pady=(4, 16))
+    # ---------- 标签页二：移位运算 ----------
+    def _build_shift_page(self):
+        """移位页：输入区 / 四个移位按钮 / 结果区 / 步骤区。"""
+        page = self.shift_page
+        self.shift_value_var = tk.StringVar()
+        self.shift_base_var = tk.StringVar(value="10")
+        self.shift_count_var = tk.StringVar(value="1")
+        self.shift_result_var = tk.StringVar(value="等待移位…")
 
-        self.steps_text = tk.Text(frame, wrap="word", font=self.FONT_STEPS,
-                                  state="disabled", height=12)
-        scrollbar = ttk.Scrollbar(frame, orient="vertical",
-                                  command=self.steps_text.yview)
-        self.steps_text.configure(yscrollcommand=scrollbar.set)
+        tk.Label(page, text="移位运算演示器（32 位补码）",
+                 font=self.FONT_TITLE).pack(pady=(4, 2))
+        tk.Label(page, text="输入数值与位数，对比逻辑移位与算术移位的区别",
+                 font=self.FONT_MAIN, fg="#666666").pack(pady=(0, 8))
+
+        frame = ttk.LabelFrame(page, text=" 输入区 ", padding=10)
+        frame.pack(fill="x", padx=8, pady=4)
+        ttk.Label(frame, text="数值：", font=self.FONT_MAIN).grid(row=0, column=0, sticky="w")
+        entry = ttk.Entry(frame, textvariable=self.shift_value_var,
+                          font=self.FONT_MAIN, width=24)
+        entry.grid(row=0, column=1, sticky="w", padx=(0, 18))
+        ttk.Label(frame, text="源进制：", font=self.FONT_MAIN).grid(row=0, column=2, sticky="w")
+        ttk.Combobox(frame, textvariable=self.shift_base_var, values=self.BASE_OPTIONS,
+                     state="readonly", width=6, font=self.FONT_MAIN).grid(row=0, column=3, padx=(0, 18))
+        ttk.Label(frame, text="移位位数：", font=self.FONT_MAIN).grid(row=0, column=4, sticky="w")
+        ttk.Spinbox(frame, textvariable=self.shift_count_var, from_=0, to=31,
+                    width=5, font=self.FONT_MAIN).grid(row=0, column=5)
+        ttk.Label(frame,
+                  text="提示：逻辑右移高位补 0，算术右移高位补符号位；左移低位一律补 0。",
+                  font=self.FONT_MAIN, foreground="#888888").grid(
+                      row=1, column=0, columnspan=6, sticky="w", pady=(8, 0))
+
+        action = ttk.Frame(page, padding=(0, 6))
+        action.pack(fill="x", padx=8)
+        ttk.Button(action, text="逻辑左移",
+                   command=lambda: self._on_shift("logical_left")).pack(side="left", padx=(0, 6))
+        ttk.Button(action, text="逻辑右移",
+                   command=lambda: self._on_shift("logical_right")).pack(side="left", padx=(0, 6))
+        ttk.Button(action, text="算术左移",
+                   command=lambda: self._on_shift("arithmetic_left")).pack(side="left", padx=(0, 6))
+        ttk.Button(action, text="算术右移",
+                   command=lambda: self._on_shift("arithmetic_right")).pack(side="left", padx=(0, 6))
+        self.shift_clear_button = ttk.Button(action, text="清空")
+        self.shift_clear_button.pack(side="left")
+
+        result = ttk.LabelFrame(page, text=" 结果区 ", padding=10)
+        result.pack(fill="x", padx=8, pady=4)
+        ttk.Label(result, textvariable=self.shift_result_var,
+                  font=self.FONT_RESULT, foreground="#1a56db").pack(anchor="w")
+
+        self.shift_steps = self._make_steps_area(page, " 移位步骤展示区 ")
+
+    def _make_steps_area(self, parent, title: str):
+        """构造一个带滚动条与行类型配色的步骤展示区，返回 Text 控件。"""
+        frame = ttk.LabelFrame(parent, text=title, padding=8)
+        frame.pack(fill="both", expand=True, padx=8, pady=(4, 10))
+        text = tk.Text(frame, wrap="word", font=self.FONT_STEPS,
+                       state="disabled", height=12)
+        scrollbar = ttk.Scrollbar(frame, orient="vertical", command=text.yview)
+        text.configure(yscrollcommand=scrollbar.set)
         scrollbar.pack(side="right", fill="y")
-        self.steps_text.pack(side="left", fill="both", expand=True)
+        text.pack(side="left", fill="both", expand=True)
+        text.tag_configure("title", foreground="#1a56db",
+                           font=("Microsoft YaHei", 11, "bold"), spacing1=6)
+        text.tag_configure("detail", foreground="#24292f")
+        text.tag_configure("note", foreground="#6a737d")
+        text.tag_configure("result", foreground="#0a7d3f",
+                           font=("Microsoft YaHei", 11, "bold"), spacing1=6)
+        return text
 
-        # 按行类型配置文字样式，让阶段标题与结论一眼可辨
-        self.steps_text.tag_configure("title", foreground="#1a56db",
-                                     font=("Microsoft YaHei", 11, "bold"),
-                                     spacing1=6)
-        self.steps_text.tag_configure("detail", foreground="#24292f")
-        self.steps_text.tag_configure("note", foreground="#6a737d")
-        self.steps_text.tag_configure("result", foreground="#0a7d3f",
-                                      font=("Microsoft YaHei", 11, "bold"),
-                                      spacing1=6)
-
-    # ---- 供 main 层调用的接口 ----
+    # ---------- 供 main 层调用的接口 ----------
     def set_handlers(self, on_convert, on_clear):
-        """由入口层注入按钮回调，界面层不自己写业务逻辑。"""
+        """由入口层注入转换页按钮回调，界面层不自己写业务逻辑。"""
         self._on_convert = on_convert
         self.convert_button.configure(command=on_convert)
         self.clear_button.configure(command=on_clear)
 
+    def set_shift_handler(self, on_shift):
+        """由入口层注入移位回调，签名接收 operation 字符串。"""
+        self._on_shift = on_shift
+
     def get_input(self):
-        """读取界面输入，返回 (数值字符串, 源进制, 目标进制)。"""
-        return (self.value_var.get(),
-                int(self.src_var.get()),
-                int(self.dst_var.get()))
+        """读取转换页输入，返回 (数值字符串, 源进制, 目标进制)。"""
+        return (self.value_var.get(), int(self.src_var.get()), int(self.dst_var.get()))
+
+    def get_shift_input(self):
+        """读取移位页输入，返回 (数值字符串, 源进制, 位数字符串)。"""
+        return (self.shift_value_var.get(), int(self.shift_base_var.get()),
+                self.shift_count_var.get())
 
     def show_result(self, outcome: dict):
-        """渲染结果区与步骤区；只使用算法层返回的结构化数据。"""
+        """渲染转换结果区与步骤区；只使用算法层返回的结构化数据。"""
         self.result_var.set("%s　　（前缀写法：%s）"
                             % (outcome["result"], outcome["prefix"] or "无"))
-        self._render_steps(outcome["steps"])
+        self._render_steps(self.convert_steps, outcome["steps"])
 
-    def _render_steps(self, steps: list):
+    def show_shift_result(self, outcome: dict):
+        """渲染移位结果区与步骤区。"""
+        self.shift_result_var.set("%s　　（有符号值：%d）"
+                                  % (outcome["result"], outcome["signed"]))
+        self._render_steps(self.shift_steps, outcome["steps"])
+
+    def _render_steps(self, text_widget, steps: list):
         """把结构化步骤逐行写入 Text，并套用对应行类型的样式。"""
-        self.steps_text.configure(state="normal")
-        self.steps_text.delete("1.0", "end")
+        text_widget.configure(state="normal")
+        text_widget.delete("1.0", "end")
         for step in steps:
-            self.steps_text.insert("end", step["text"] + "\n", step["kind"])
-        self.steps_text.configure(state="disabled")
-        self.steps_text.see("1.0")   # 每次转换都回到第一行开始看
+            text_widget.insert("end", step["text"] + "\n", step["kind"])
+        text_widget.configure(state="disabled")
+        text_widget.see("1.0")   # 每次都回到第一行开始看
 
     def show_error(self, message: str):
-        """校验失败时弹中文提示，并清空上一次的结果与步骤。"""
+        """校验失败时弹中文提示，并清空上一次的转换结果与步骤。"""
         messagebox.showwarning("输入有误", message)
         self.result_var.set("等待转换…")
-        self._render_steps([{"kind": "note", "text": "请先修正输入后重新点击「开始转换」。"}])
+        self._render_steps(self.convert_steps,
+                           [{"kind": "note", "text": "请先修正输入后重新点击「开始转换」。"}])
+
+    def show_shift_error(self, message: str):
+        """移位校验失败时的中文提示。"""
+        messagebox.showwarning("输入有误", message)
+        self.shift_result_var.set("等待移位…")
+        self._render_steps(self.shift_steps,
+                           [{"kind": "note", "text": "请先修正输入后重新选择移位操作。"}])
 
     def clear(self):
-        """清空输入、结果、步骤，并把进制下拉框恢复默认值。"""
+        """清空转换页输入、结果、步骤，并恢复默认进制。"""
         self.value_var.set("")
         self.src_var.set("10")
         self.dst_var.set("2")
         self.result_var.set("等待转换…")
-        self.steps_text.configure(state="normal")
-        self.steps_text.delete("1.0", "end")
-        self.steps_text.configure(state="disabled")
+        self._render_steps(self.convert_steps, [])
+
+    def clear_shift(self):
+        """清空移位页输入、结果、步骤，并恢复默认值。"""
+        self.shift_value_var.set("")
+        self.shift_base_var.set("10")
+        self.shift_count_var.set("1")
+        self.shift_result_var.set("等待移位…")
+        self._render_steps(self.shift_steps, [])
 
 
 # ==========================================================================
@@ -341,7 +547,7 @@ def main():
     ui = ConverterUI(root)
 
     def handle_convert():
-        """按钮回调：取输入 → 调用算法层 → 把结果交回界面层渲染。"""
+        """转换页按钮回调：取输入 → 调用算法层 → 把结果交回界面层渲染。"""
         try:
             value_text, src_base, dst_base = ui.get_input()
             outcome = ConvertLayer.convert(value_text, src_base, dst_base)
@@ -353,7 +559,22 @@ def main():
             return
         ui.show_result(outcome)
 
+    def handle_shift(operation):
+        """移位页按钮回调：取输入 → 调用移位算法层 → 渲染结果。"""
+        try:
+            value_text, src_base, count_text = ui.get_shift_input()
+            outcome = ShiftLayer.shift(value_text, src_base, count_text, operation)
+        except Exception as exc:
+            ui.show_shift_error("移位过程出现异常：%s" % exc)
+            return
+        if not outcome["ok"]:
+            ui.show_shift_error(outcome["error"])
+            return
+        ui.show_shift_result(outcome)
+
     ui.set_handlers(handle_convert, ui.clear)
+    ui.set_shift_handler(handle_shift)
+    ui.shift_clear_button.configure(command=ui.clear_shift)
     root.mainloop()
 
 
