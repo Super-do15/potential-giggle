@@ -199,14 +199,3 @@ git push -u origin feature/ui-a2   → 成功
 | 人工介入微调/修复 | 交互一（导入位置与延迟注解）、交互二（补装 tcl/tk、不改代码绕过）、交互三（拒绝全局关闭证书校验，改仓库本地最小配置） |
 | 识别并修正 AI「幻觉」或低级错误 | 交互二（隐性环境假设）、交互三（不安全的 `sslVerify=false`）、附注（两处名实不符） |
 | 非盲目复制粘贴 | 三次交互均有「实测 → 判定根因 → 有取舍地修改 → 验证」闭环 |
-
----
-
-## 其他成员记录待补
-
-本文件目前仅覆盖 UI 界面模块（`feature/ui-a2`）。按作业要求，其余成员可在本文件后续追加各自的代表性交互与人工介入记录，建议沿用「提示词 / AI 原始输出 / 人工介入修改 / 验证」四段结构：
-
-- `feature/core-liuyuhe`（核心计算模块）
-- `feature/core-wangaokun`（核心计算模块）
-- `feature/event-lsm`、`feature/event-wangzihan`（事件响应模块）
-- `feature/integration`（集成与 README 维护）
